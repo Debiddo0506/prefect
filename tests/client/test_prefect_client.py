@@ -1119,6 +1119,115 @@ async def test_create_flow_run_with_state(prefect_client):
     assert flow_run.state.is_running()
 
 
+async def test_create_flow_run_idempotency_key(prefect_client: PrefectClient):
+    @flow
+    def foo():
+        pass
+
+    flow_run_1 = await prefect_client.create_flow_run(foo, idempotency_key="same-key")
+    flow_run_2 = await prefect_client.create_flow_run(foo, idempotency_key="same-key")
+    assert flow_run_2.id == flow_run_1.id
+    assert flow_run_1.idempotency_key == "same-key"
+
+    flow_run_3 = await prefect_client.create_flow_run(foo, idempotency_key="other-key")
+    assert flow_run_3.id != flow_run_1.id
+
+    flow_run_4 = await prefect_client.create_flow_run(foo)
+    assert flow_run_4.id != flow_run_1.id
+    assert flow_run_4.idempotency_key is not None
+
+
+async def test_create_flow_run_retry_after_read_timeout_deduplicates(
+    prefect_client: PrefectClient, monkeypatch: pytest.MonkeyPatch
+):
+    from prefect.settings import PREFECT_CLIENT_MAX_RETRIES, temporary_settings
+
+    @flow
+    def foo():
+        pass
+
+    monkeypatch.setattr("anyio.sleep", AsyncMock())
+
+    seen_keys: list[str | None] = []
+    original_send = httpx.AsyncClient.send
+    timed_out_once = False
+
+    async def send_with_first_timeout(
+        self: httpx.AsyncClient, request: httpx.Request, **kwargs: Any
+    ):
+        nonlocal timed_out_once
+        response = await original_send(self, request, **kwargs)
+        if request.method == "POST" and str(request.url).endswith("/flow_runs/"):
+            payload = json.loads(request.content)
+            seen_keys.append(payload.get("idempotency_key"))
+            if not timed_out_once:
+                timed_out_once = True
+                raise httpx.ReadTimeout("timed out reading response", request=request)
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send_with_first_timeout)
+
+    with temporary_settings({PREFECT_CLIENT_MAX_RETRIES: 2}):
+        flow_run = await prefect_client.create_flow_run(foo)
+
+    assert len(seen_keys) == 2
+    assert seen_keys[0] is not None
+    assert seen_keys[0] == seen_keys[1]
+    assert flow_run.idempotency_key == seen_keys[0]
+
+    all_runs_for_flow = await prefect_client.read_flow_runs(
+        flow_filter=FlowFilter(id={"any_": [flow_run.flow_id]})
+    )
+    assert len(all_runs_for_flow) == 1
+    assert all_runs_for_flow[0].id == flow_run.id
+
+
+def test_sync_create_flow_run_retry_after_read_timeout_deduplicates(
+    sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+):
+    from prefect.settings import PREFECT_CLIENT_MAX_RETRIES, temporary_settings
+
+    @flow
+    def foo():
+        pass
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    seen_keys: list[str | None] = []
+    original_send = httpx.Client.send
+    timed_out_once = False
+
+    def send_with_first_timeout(
+        self: httpx.Client, request: httpx.Request, **kwargs: Any
+    ):
+        nonlocal timed_out_once
+        response = original_send(self, request, **kwargs)
+        if request.method == "POST" and str(request.url).endswith("/flow_runs/"):
+            payload = json.loads(request.content)
+            seen_keys.append(payload.get("idempotency_key"))
+            if not timed_out_once:
+                timed_out_once = True
+                raise httpx.ReadTimeout("timed out reading response", request=request)
+        return response
+
+    monkeypatch.setattr(httpx.Client, "send", send_with_first_timeout)
+
+    with temporary_settings({PREFECT_CLIENT_MAX_RETRIES: 2}):
+        flow_run = sync_prefect_client.create_flow_run(foo)
+
+    assert len(seen_keys) == 2
+    assert seen_keys[0] is not None
+    assert seen_keys[0] == seen_keys[1]
+    assert flow_run.idempotency_key == seen_keys[0]
+
+    all_runs_for_flow = sync_prefect_client.read_flow_runs(
+        flow_filter=FlowFilter(id={"any_": [flow_run.flow_id]})
+    )
+    assert len(all_runs_for_flow) == 1
+    assert all_runs_for_flow[0].id == flow_run.id
+
+
+
 async def test_set_then_read_flow_run_state(prefect_client):
     @flow
     def foo():
